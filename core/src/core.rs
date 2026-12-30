@@ -358,27 +358,50 @@ pub fn read_f64(path: &str) -> Result<f64> {
         .map_err(|e| format!("parse {}: {}", path, e))
 }
 
-/// Préfixes sysfs dans lesquels l'aide privilégiée (`--sysfs-write`)
-/// accepte d'écrire. Tout chemin hors de ces arbres est refusé —
-/// l'aide tourne en root, elle ne doit jamais devenir un
-/// « écris-n'importe-quoi » générique.
-pub const SYSFS_WRITE_PREFIXES: &[&str] = &[
-    "/sys/devices/system/cpu/",
-    "/sys/class/drm/",
-    "/sys/class/power_supply/",
-];
-
-/// Vrai si le chemin est un chemin sysfs autorisé en écriture
-/// (cf. [`SYSFS_WRITE_PREFIXES`]).
+/// Le réglage matériel n'est activé que sur la cible x86_64 actuellement
+/// prise en charge. Les builds ARM64 restent strictement en lecture seule
+/// jusqu'à l'implémentation et la validation d'un backend matériel dédié.
 ///
-/// Le chemin est vérifié **littéralement** : toute composante `..`
-/// (traversée) est rejetée — l'aide root ne doit pas être détournable
-/// vers `/sys/devices/system/cpu/../../etc/passwd`.
+/// En particulier, l'architecture AArch64 ne doit pas réutiliser les profils
+/// Surface/Intel : les SoC Qualcomm exposent plusieurs policies CPU et des
+/// interfaces sysfs différentes.
+pub const TUNING_SUPPORTED: bool = cfg!(target_arch = "x86_64");
+
+/// Vérifie qu'un chemin correspond exactement à un attribut de réglage connu.
+///
+/// L'aide pkexec tourne en root : une simple allowlist de répertoires est
+/// insuffisante. Seuls les trois attributs cpufreq et les deux attributs
+/// Intel GPU réellement utilisés par l'application sont autorisés. Aucun
+/// fichier d'alimentation, d'activation CPU ou autre n'est modifiable.
 pub fn sysfs_writable(path: &str) -> bool {
+    if !TUNING_SUPPORTED || !path.starts_with('/') {
+        return false;
+    }
     if path.split('/').any(|c| c == "..") {
         return false;
     }
-    SYSFS_WRITE_PREFIXES.iter().any(|p| path.starts_with(p))
+
+    let parts: Vec<&str> = path.split('/').collect();
+    match parts.as_slice() {
+        ["", "sys", "devices", "system", "cpu", cpu, "cpufreq", attr]
+            if numeric_suffix(cpu, "cpu") =>
+        {
+            matches!(
+                *attr,
+                "scaling_governor" | "scaling_min_freq" | "scaling_max_freq"
+            )
+        }
+        ["", "sys", "class", "drm", card, attr] if numeric_suffix(card, "card") => {
+            matches!(*attr, "gt_min_freq_mhz" | "gt_max_freq_mhz")
+        }
+        _ => false,
+    }
+}
+
+fn numeric_suffix(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+    })
 }
 
 /// Vrai si le processus tourne en root.
@@ -456,15 +479,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sysfs_write_allowlist() {
-        assert!(sysfs_writable("/sys/devices/system/cpu/cpu3/cpufreq/scaling_governor"));
-        assert!(sysfs_writable("/sys/class/drm/card1/gt_min_freq_mhz"));
-        assert!(sysfs_writable("/sys/class/power_supply/BAT1/charge_control_end_threshold"));
-        // Hors allowlist : refus.
-        assert!(!sysfs_writable("/sys/devices/system/cpu")); // préfixe incomplet
+    fn sysfs_write_allowlist_is_exact_and_architecture_gated() {
+        assert_eq!(
+            sysfs_writable("/sys/devices/system/cpu/cpu3/cpufreq/scaling_governor"),
+            TUNING_SUPPORTED
+        );
+        assert_eq!(
+            sysfs_writable("/sys/class/drm/card1/gt_min_freq_mhz"),
+            TUNING_SUPPORTED
+        );
+
+        // Attributs hors périmètre : refus sur toutes les architectures.
+        assert!(!sysfs_writable("/sys/class/power_supply/BAT1/charge_control_end_threshold"));
+        assert!(!sysfs_writable("/sys/devices/system/cpu/cpu3/online"));
+        assert!(!sysfs_writable("/sys/devices/system/cpu/cpu3/cpufreq/affected_cpus"));
+        assert!(!sysfs_writable("/sys/class/drm/card1/device/power/control"));
+        assert!(!sysfs_writable("/sys/devices/system/cpu")); // chemin incomplet
         assert!(!sysfs_writable("/etc/passwd"));
         assert!(!sysfs_writable("/sys/firmware/acpi/platform_profile"));
         assert!(!sysfs_writable("/sys/devices/system/cpu/../../etc/passwd"));
+        assert!(!sysfs_writable("sys/devices/system/cpu/cpu3/cpufreq/scaling_governor"));
     }
 
     #[test]
